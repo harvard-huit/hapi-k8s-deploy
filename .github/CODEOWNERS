@@ -1,0 +1,4 @@
+# Default owners for everything in the repo: @harvard-huit/hapi is requested for
+# review on every pull request. k8sdeploy runs in every app's deploy with
+# Secrets Manager and EKS access, so every change gets an owner's review.
+*       @harvard-huit/hapi
