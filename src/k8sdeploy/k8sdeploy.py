@@ -187,6 +187,12 @@ class KubernetesDeploy():
                 print("The requested secret can't be decrypted using the provided KMS key:", e)
             elif e.response['Error']['Code'] == 'InternalServiceError':
                 print("An error occurred on service side:", e)
+            # Fail here with the AWS cause. Returning None used to surface later as
+            # "'NoneType' object has no attribute 'split'", hiding AccessDenied,
+            # Throttling and every other code not listed above.
+            raise RuntimeError(
+                f"Could not read secret {secret_name} from Secrets Manager: "
+                f"{e.response['Error']['Code']}") from e
         else:
             # Secrets Manager decrypts the secret value using the associated KMS CMK
             # Depending on whether the secret was a string or binary, only one of these fields will be populated

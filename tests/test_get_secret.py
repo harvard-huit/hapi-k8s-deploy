@@ -1,5 +1,5 @@
 """
-get_secret() without six (the deploy outage of 2026-12-14).
+get_secret() and declared dependencies (the deploy outage of 2026-12-14).
 
 k8sdeploy imported `six` without declaring it; it was installed only through
 python-dateutil 2.x. python-dateutil 4 dropped six, so `import k8sdeploy` failed and
@@ -9,33 +9,64 @@ what six.b() produced (latin-1), so existing Kubernetes secrets do not change.
 import ast
 import base64
 import pathlib
+import sys
 from unittest import mock
 
 import pytest
+from botocore.exceptions import ClientError
 
+import k8sdeploy
 from k8sdeploy import k8sdeploy as module
 from k8sdeploy.k8sdeploy import KubernetesDeploy
 
-SOURCE = pathlib.Path(module.__file__)
+PACKAGE_DIR = pathlib.Path(k8sdeploy.__file__).parent
+SRC_DIR = pathlib.Path(__file__).resolve().parent.parent / "src" / "k8sdeploy"
+
+# Import names of the packages declared in pyproject.toml, plus botocore, which
+# boto3 always installs. Anything else a module imports must be standard library.
+DECLARED = {"boto3", "botocore", "yaml", "jinja2", "k8sdeploy"}
 
 
-def test_k8sdeploy_does_not_import_six():
-    tree = ast.parse(SOURCE.read_text())
-    imported = set()
+def _top_level_imports(path):
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    names = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
-            imported.update(alias.name.split(".")[0] for alias in node.names)
-        elif isinstance(node, ast.ImportFrom) and node.module:
-            imported.add(node.module.split(".")[0])
-    assert "six" not in imported, "six is not a declared dependency; do not import it"
+            names.update(alias.name.split(".")[0] for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
+            names.add(node.module.split(".")[0])
+    return names
+
+
+def test_tests_run_against_the_source_tree():
+    assert PACKAGE_DIR.resolve() == SRC_DIR.resolve(), (
+        f"tests imported k8sdeploy from {PACKAGE_DIR}, not {SRC_DIR}; "
+        "pyproject's pytest pythonpath should point at src")
+
+
+@pytest.mark.skipif(sys.version_info < (3, 10), reason="needs sys.stdlib_module_names")
+@pytest.mark.parametrize("path", sorted(SRC_DIR.glob("*.py")), ids=lambda p: p.name)
+def test_every_import_is_declared_or_standard_library(path):
+    undeclared = {
+        name for name in _top_level_imports(path)
+        if name not in DECLARED and name not in sys.stdlib_module_names
+    }
+    assert not undeclared, (
+        f"{path.name} imports {sorted(undeclared)}, which pyproject.toml does not "
+        "declare; a transitive dependency can disappear at any time (six did)")
+
+
+def _client(**behavior):
+    client = mock.Mock()
+    client.get_secret_value.configure_mock(**behavior)
+    session = mock.Mock()
+    session.client.return_value = client
+    return session
 
 
 def _secret(secret_string):
-    client = mock.Mock()
-    client.get_secret_value.return_value = {"SecretString": secret_string}
-    session = mock.Mock()
-    session.client.return_value = client
     deploy = KubernetesDeploy.__new__(KubernetesDeploy)
+    session = _client(return_value={"SecretString": secret_string})
     with mock.patch.object(module.boto3.session, "Session", return_value=session):
         return deploy.get_secret("some/secret")
 
@@ -53,3 +84,14 @@ def test_secret_string_is_base64_of_its_latin1_bytes(value):
 def test_non_latin1_secret_still_raises_like_six_did():
     with pytest.raises(UnicodeEncodeError):
         _secret("snowman ☃")
+
+
+@pytest.mark.parametrize("code", ["AccessDeniedException", "ResourceNotFoundException",
+                                  "ThrottlingException"])
+def test_unreadable_secret_fails_with_the_aws_cause(code):
+    error = ClientError({"Error": {"Code": code, "Message": "nope"}}, "GetSecretValue")
+    deploy = KubernetesDeploy.__new__(KubernetesDeploy)
+    with mock.patch.object(module.boto3.session, "Session",
+                           return_value=_client(side_effect=error)):
+        with pytest.raises(RuntimeError, match=f"dev/app-secret.*{code}"):
+            deploy.get_secret("dev/app-secret")
