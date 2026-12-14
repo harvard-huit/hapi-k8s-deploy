@@ -10,7 +10,6 @@ import sys
 from contextlib import contextmanager
 from botocore.exceptions import ClientError, NoCredentialsError
 from subprocess import run, check_output, CalledProcessError
-from six import b
 from time import sleep
 
 # EKS cluster name per generation. A refactor that renames clusters adds a
@@ -188,12 +187,22 @@ class KubernetesDeploy():
                 print("The requested secret can't be decrypted using the provided KMS key:", e)
             elif e.response['Error']['Code'] == 'InternalServiceError':
                 print("An error occurred on service side:", e)
+            # Fail here with the AWS cause. Returning None used to surface later as
+            # "'NoneType' object has no attribute 'split'", hiding AccessDenied,
+            # Throttling and every other code not listed above.
+            raise RuntimeError(
+                f"Could not read secret {secret_name} from Secrets Manager: "
+                f"{e.response['Error']['Code']}") from e
         else:
             # Secrets Manager decrypts the secret value using the associated KMS CMK
             # Depending on whether the secret was a string or binary, only one of these fields will be populated
             if 'SecretString' in get_secret_value_response:
                 text_secret_data = get_secret_value_response['SecretString']
-                return base64.b64encode(b(text_secret_data)).decode('utf-8') 
+                # latin-1 is what six.b() did on Python 3, so every Kubernetes secret
+                # value stays byte-for-byte what it was. six was never a declared
+                # dependency: it came in through python-dateutil 2.x, and dateutil 4
+                # dropped it, which broke every deploy with ModuleNotFoundError.
+                return base64.b64encode(text_secret_data.encode('latin-1')).decode('utf-8')
             else:
                 print("binary data", get_secret_value_response['SecretBinary'])
                 binary_secret_data = get_secret_value_response['SecretBinary']

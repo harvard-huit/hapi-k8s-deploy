@@ -1,0 +1,28 @@
+# Run the test suite on every pull request and on pushes to development and main.
+# Consumers pip-install this repo straight from a branch, so a broken import (as on
+# 2026-12-14, when python-dateutil 4 stopped installing six) reaches every deploy
+# unless the tests catch it first. Dependencies are installed fresh, as CI installs them.
+name: tests
+
+on:
+  pull_request:
+  push:
+    branches: [development, main]
+
+permissions:
+  contents: read
+
+jobs:
+  pytest:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          pip install . pytest
+      - name: Test
+        run: python -m pytest -q
